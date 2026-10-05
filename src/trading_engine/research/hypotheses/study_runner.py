@@ -28,7 +28,10 @@ from trading_engine.research.models import (
 )
 from trading_engine.research.registry import HypothesisRegistry
 from trading_engine.research.results import ResultsStore
-from trading_engine.research.statistics import StatisticsEngine, ConfidenceInterval
+from trading_engine.research.statistics import (
+    StatisticsEngine, ConfidenceInterval,
+    MultipleTestingTracker, MultipleTestingRecord,
+)
 from trading_engine.research.validation import EdgeEvaluator
 from trading_engine.research.walk_forward import WalkForwardEngine, WalkForwardResult
 from trading_engine.research.robustness import RobustnessChecker, CostStressReport
@@ -86,6 +89,11 @@ class HypAStudyReport:
 
     # Cost robustness (optional)
     cost_stress_report: Optional[CostStressReport] = None
+
+    # Multiple-testing correction
+    multiple_testing_tracker: Optional[MultipleTestingTracker] = None
+    bonferroni_threshold: Optional[float] = None
+    holm_results: Optional[list] = None  # list[tuple[MultipleTestingRecord, bool]]
 
     # Final edge evaluation
     edge_evaluation: Optional[EdgeEvaluation] = None
@@ -194,7 +202,27 @@ class HypAStudyRunner:
                     for h in HORIZONS:
                         getattr(report, key)[h] = None
 
-            # 3. Bootstrap CIs for gross mean return (LONG + SHORT per horizon)
+            # 3. Multiple-testing correction across all horizon × direction combinations
+            mt_tracker = MultipleTestingTracker()
+            for direction, gross_key in [("LONG", "long_gross"), ("SHORT", "short_gross")]:
+                dir_results = getattr(report, gross_key)
+                for h in HORIZONS:
+                    res = dir_results.get(h)
+                    if res is None or res.valid_count < 2:
+                        continue
+                    mt_tracker.register(MultipleTestingRecord(
+                        test_id=f"HYP-A-001-{direction}-H{h}",
+                        hypothesis_id=HYP_A_001_ID,
+                        research_family="HYP-A-breakout-BTCUSDT-H4",
+                        p_value=res.p_value,
+                        test_statistic=res.t_statistic,
+                        n_observations=res.valid_count,
+                    ))
+            report.multiple_testing_tracker = mt_tracker
+            report.bonferroni_threshold = mt_tracker.bonferroni_threshold(alpha=0.05)
+            report.holm_results = mt_tracker.holm_sorted(alpha=0.05)
+
+            # 5. Bootstrap CIs for gross mean return (LONG + SHORT per horizon)
             # Reuse already-computed results to avoid re-running the engine.
             cis: dict = {}
             for direction, times, key in [("LONG", long_times, "long_gross"), ("SHORT", short_times, "short_gross")]:
@@ -216,11 +244,11 @@ class HypAStudyRunner:
                             pass
             report.bootstrap_cis = cis
 
-            # 4. Parameter snapshot
+            # 6. Parameter snapshot
             param_snap = make_parameter_snapshot(dataset_id, dataset_hash)
             report.parameter_hash = param_snap.parameter_hash
 
-            # 5. Walk-forward (optional, no-trade baseline)
+            # 7. Walk-forward (optional, no-trade baseline)
             if run_walk_forward and len(sorted_candles) >= wf_train_bars + wf_test_bars:
                 wf_engine = WalkForwardEngine(
                     candles=sorted_candles,
@@ -232,7 +260,7 @@ class HypAStudyRunner:
                 )
                 report.walk_forward_result = wf_engine.run()
 
-            # 6. Cost robustness (optional, no-trade baseline)
+            # 8. Cost robustness (optional, no-trade baseline)
             if run_cost_stress:
                 checker = RobustnessChecker()
                 report.cost_stress_report = checker.cost_stress(
@@ -242,7 +270,7 @@ class HypAStudyRunner:
                     hypothesis_id=HYP_A_001_ID,
                 )
 
-            # 7. Edge evaluation based on event study results
+            # 9. Edge evaluation based on event study results
             verdict, reasoning = _evaluate_event_study(report)
             report.final_verdict = verdict
             report.edge_evaluation = EdgeEvaluation(

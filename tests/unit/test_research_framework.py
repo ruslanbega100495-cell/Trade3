@@ -860,3 +860,220 @@ class TestMultipleTestingTracker:
         for i in range(10):
             tracker.register(_make_record(f"T{i}", p_value=0.05))
         assert tracker.count() == 10
+
+
+# ── New tests: t_statistic / p_value in EventStudyResult ─────────────────
+
+class TestEventStudyTTest:
+    def _make_engine(self, returns: list[float]):
+        """Engine with events that produce known forward returns."""
+        from trading_engine.data.models import CandleRecord
+        from trading_engine.data.alignment import candle_available_at
+        from trading_engine.research.event_study import EventStudyEngine
+
+        closes = [100.0] + [100.0 * (1 + r) for r in returns]
+        candles = []
+        for i, close in enumerate(closes):
+            open_time = _BASE + timedelta(hours=4 * i)
+            close_time = candle_available_at(open_time, "H4")
+            p = Decimal(str(round(close, 6)))
+            candles.append(CandleRecord(
+                symbol="BTCUSDT", timeframe="H4",
+                open_time=open_time, close_time=close_time, available_at=close_time,
+                open=p, high=p + Decimal("1"), low=p - Decimal("1"), close=p,
+                volume=Decimal("100"), turnover=Decimal("10000"),
+            ))
+        # Event: trigger on candle[0], measure at candle[0+1]
+        event_times = [candles[0].available_at]
+        return EventStudyEngine(
+            event_times=event_times, candles=candles, horizons=[1], hypothesis_id="TST"
+        )
+
+    def test_p_value_populated_with_sufficient_data(self):
+        """p_value should be computed when there are >= 2 valid events."""
+        from trading_engine.research.event_study import EventStudyEngine
+        from trading_engine.data.alignment import candle_available_at
+        from trading_engine.data.models import CandleRecord
+
+        candles = []
+        closes = [100.0, 110.0, 105.0, 115.0, 108.0, 112.0]
+        for i, close in enumerate(closes):
+            open_time = _BASE + timedelta(hours=4 * i)
+            ct = candle_available_at(open_time, "H4")
+            p = Decimal(str(close))
+            candles.append(CandleRecord(
+                symbol="BTCUSDT", timeframe="H4",
+                open_time=open_time, close_time=ct, available_at=ct,
+                open=p, high=p + Decimal("1"), low=p - Decimal("1"), close=p,
+                volume=Decimal("100"), turnover=Decimal("10000"),
+            ))
+        event_times = [c.available_at for c in candles[:4]]
+        engine = EventStudyEngine(event_times=event_times, candles=candles, horizons=[1], hypothesis_id="TST")
+        results = engine.run()
+        r = results[1]
+        assert r.valid_count >= 2
+        assert r.p_value is not None
+        assert r.t_statistic is not None
+        assert 0.0 <= r.p_value <= 1.0
+
+    def test_p_value_none_when_single_event(self):
+        """p_value is None when < 2 valid returns."""
+        from trading_engine.research.event_study import EventStudyEngine
+        from trading_engine.data.alignment import candle_available_at
+        from trading_engine.data.models import CandleRecord
+
+        candles = []
+        for i in range(3):
+            open_time = _BASE + timedelta(hours=4 * i)
+            ct = candle_available_at(open_time, "H4")
+            p = Decimal("100")
+            candles.append(CandleRecord(
+                symbol="BTCUSDT", timeframe="H4",
+                open_time=open_time, close_time=ct, available_at=ct,
+                open=p, high=p + Decimal("1"), low=p - Decimal("1"), close=p,
+                volume=Decimal("100"), turnover=Decimal("10000"),
+            ))
+        engine = EventStudyEngine(event_times=[candles[0].available_at], candles=candles, horizons=[1], hypothesis_id="TST")
+        results = engine.run()
+        # Only 1 valid return → t-test undefined
+        assert results[1].p_value is None
+        assert results[1].t_statistic is None
+
+
+# ── New tests: MultipleTestingTracker wired in HypAStudyReport ────────────
+
+class TestMultipleTestingInStudyRunner:
+    def _run_study(self):
+        from trading_engine.research.hypotheses.study_runner import HypAStudyRunner
+        from trading_engine.research.registry import HypothesisRegistry
+        from trading_engine.research.results import ResultsStore
+        from trading_engine.research.models import DataSplit, SplitType
+        from trading_engine.data.models import CandleRecord
+        from trading_engine.data.alignment import candle_available_at
+
+        # Build a series that produces multiple LONG breakout events:
+        # 20 flat bars at 65000, then oscillating rises to generate breakouts.
+        candles = []
+        closes = (
+            [65000.0] * 20  # flat consolidation
+            + [65000.0 + i * 300 for i in range(1, 41)]  # strong up-trend produces breakouts
+        )
+        for i, close in enumerate(closes):
+            open_time = _BASE + timedelta(hours=4 * i)
+            ct = candle_available_at(open_time, "H4")
+            p = Decimal(str(close))
+            candles.append(CandleRecord(
+                symbol="BTCUSDT", timeframe="H4",
+                open_time=open_time, close_time=ct, available_at=ct,
+                open=p, high=p + Decimal("100"), low=p - Decimal("100"), close=p,
+                volume=Decimal("100"), turnover=Decimal("6500000"),
+            ))
+
+        split = DataSplit(
+            split_type=SplitType.TRAIN,
+            start=candles[0].open_time,
+            end=candles[-1].available_at,
+            dataset_id="test-ds",
+            dataset_hash="abc123",
+        )
+        registry = HypothesisRegistry()
+        store = ResultsStore()
+        runner = HypAStudyRunner(registry, store)
+        return runner.run(candles=candles, dataset_id="test-ds", dataset_hash="abc123", split=split)
+
+    def test_tracker_is_populated(self):
+        report = self._run_study()
+        assert report.multiple_testing_tracker is not None
+        assert report.multiple_testing_tracker.count() > 0
+
+    def test_bonferroni_threshold_is_set(self):
+        report = self._run_study()
+        n = report.multiple_testing_tracker.count()
+        if n > 0:
+            assert report.bonferroni_threshold == pytest.approx(0.05 / n, rel=1e-9)
+
+    def test_holm_results_is_list(self):
+        report = self._run_study()
+        assert isinstance(report.holm_results, list)
+
+
+# ── New tests: ResultsStore disk persistence ──────────────────────────────
+
+class TestResultsStorePersistence:
+    def _make_run(self, run_id: str):
+        import sys
+        from trading_engine.research.models import (
+            ExperimentRun, RunStatus, ParameterSnapshot, DataSplit, SplitType,
+        )
+        snap = ParameterSnapshot.create(
+            parameters={"k": 1},
+            dataset_id="ds-1",
+            dataset_hash="aabbccdd11223344",
+            code_version="test",
+            strategy_version="v1",
+            cost_model_version="v1",
+            feature_set_version="v1",
+        )
+        split = DataSplit(
+            split_type=SplitType.TRAIN,
+            start=_BASE,
+            end=_BASE + timedelta(days=30),
+            dataset_id="ds-1",
+            dataset_hash="aabbccdd11223344",
+        )
+        return ExperimentRun(
+            run_id=run_id,
+            hypothesis_id="HYP-Z-001",
+            parameter_snapshot=snap,
+            split=split,
+            started_at=_BASE,
+            completed_at=_BASE + timedelta(minutes=1),
+            status=RunStatus.COMPLETED,
+            metrics=None,
+            error_type=None,
+            error_message=None,
+            python_version=sys.version.split()[0],
+            dependency_hash="n/a",
+        )
+
+    def test_save_and_reload(self, tmp_path):
+        from trading_engine.research.results import ResultsStore
+        path = tmp_path / "runs.jsonl"
+        store1 = ResultsStore(path=path)
+        run = self._make_run("run-001")
+        store1.save(run)
+        assert path.exists()
+
+        store2 = ResultsStore(path=path)
+        assert store2.count() == 1
+        loaded = store2.get("run-001")
+        assert loaded.run_id == "run-001"
+        assert loaded.hypothesis_id == "HYP-Z-001"
+
+    def test_multiple_runs_persist(self, tmp_path):
+        from trading_engine.research.results import ResultsStore
+        path = tmp_path / "runs.jsonl"
+        store1 = ResultsStore(path=path)
+        for i in range(5):
+            store1.save(self._make_run(f"run-{i:03d}"))
+
+        store2 = ResultsStore(path=path)
+        assert store2.count() == 5
+
+    def test_no_path_still_works(self):
+        from trading_engine.research.results import ResultsStore
+        store = ResultsStore()
+        run = self._make_run("run-nopersist")
+        store.save(run)
+        assert store.count() == 1
+
+    def test_duplicate_on_reload_not_duplicated(self, tmp_path):
+        """Loading same file twice doesn't duplicate runs."""
+        from trading_engine.research.results import ResultsStore
+        path = tmp_path / "runs.jsonl"
+        store1 = ResultsStore(path=path)
+        store1.save(self._make_run("run-dup"))
+
+        store2 = ResultsStore(path=path)
+        store2._load_from_disk(path)  # second load of same file
+        assert store2.count() == 1

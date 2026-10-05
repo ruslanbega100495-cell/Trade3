@@ -45,6 +45,9 @@ class EventStudyResult:
     kurtosis: Optional[float]
     worst_return: Optional[Decimal]
     best_return: Optional[Decimal]
+    # One-sample t-test: H0 = mean return == 0
+    t_statistic: Optional[float] = None
+    p_value: Optional[float] = None
 
 
 class EventStudyEngine:
@@ -135,12 +138,13 @@ class EventStudyEngine:
                 q75 = Decimal(str(round(sorted_f[int(n * 0.75)], 8)))
                 worst = Decimal(str(round(min(floats), 8)))
                 best = Decimal(str(round(max(floats), 8)))
-                # skew/kurtosis require scipy or manual computation
                 skew = _skew(floats)
                 kurt = _kurtosis(floats)
+                t_stat, p_val = _ttest_mean_zero(floats)
             else:
                 mean_r = median_r = std_r = q25 = q75 = worst = best = None
                 win_rate = skew = kurt = None
+                t_stat = p_val = None
 
             results[h] = EventStudyResult(
                 hypothesis_id=self._hypothesis_id,
@@ -157,6 +161,8 @@ class EventStudyEngine:
                 kurtosis=kurt,
                 worst_return=worst,
                 best_return=best,
+                t_statistic=t_stat,
+                p_value=p_val,
             )
         return results
 
@@ -183,3 +189,15 @@ def _kurtosis(vals: list[float]) -> Optional[float]:
     if s == 0:
         return None
     return sum(((x - m) / s) ** 4 for x in vals) / n - 3.0  # excess kurtosis
+
+
+def _ttest_mean_zero(vals: list[float]) -> tuple[Optional[float], Optional[float]]:
+    """One-sample t-test: H0 = population mean == 0. Returns (t_statistic, p_value)."""
+    if len(vals) < 2:
+        return None, None
+    try:
+        from scipy import stats as _scipy_stats
+        result = _scipy_stats.ttest_1samp(vals, popmean=0.0)
+        return float(result.statistic), float(result.pvalue)
+    except Exception:
+        return None, None
