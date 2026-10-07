@@ -440,8 +440,10 @@ def main():
     # ── 1. Load dataset ──────────────────────────────────────────────────────
     print("[1] Loading BTCUSDT H4 dataset...")
     raw_dir = DATASETS_DIR / "raw" / "bybit" / SYMBOL / TIMEFRAME
-    files = sorted(f for f in raw_dir.glob("*.json") if "2026-08-28" not in f.name) \
-        if raw_dir.exists() else []
+    files = sorted(
+        f for f in raw_dir.glob("*.json")
+        if "2026-08-28" not in f.name and not f.name.startswith("oi_")
+    ) if raw_dir.exists() else []
     if not files:
         print("  ERROR: No dataset. Run scripts/run_step_7_3.py first.")
         sys.exit(1)
@@ -555,7 +557,9 @@ def main():
 
     if oi_available and oi_aligned is not None:
         try:
-            lf, sf = detect_f(train_candles, oi_aligned)
+            all_f = detect_f(train_candles, oi_aligned)
+            lf = [e for e in all_f if e.direction == "LONG"]
+            sf = [e for e in all_f if e.direction == "SHORT"]
             snap = snap_f(DATASET_ID, dataset_hash)
             strategies[HYP_F_001_ID] = dict(long=lf, short=sf, horizons=HORIZONS_F,
                 cost=COST_F, param_hash=snap.parameter_hash, dataset_hash=dataset_hash)
